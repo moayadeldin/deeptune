@@ -4,7 +4,8 @@ from pathlib import Path
 from cli import DeepTuneVisionOptions
 import pandas as pd 
 from utils import RunType
-from helpers import date_id,print_metrics_table,print_training_log_table, print_experiment_paths_table
+from helpers import (date_id, print_metrics_table, print_training_log_table,
+                     print_experiment_paths_table, print_fairness_metrics_table)
 from handlers.raw_to_parquet_dataset import raw_to_parquet
 import json
 
@@ -83,6 +84,7 @@ def main(argv=None):
         grouper=GROUPER,
         mode=args.mode,
         time_idx_column=args.time_idx_column,
+        sensitive_attribute=args.sensitive_attribute,
     )
 
     df = pd.read_parquet(train_data_path, columns=['labels'])
@@ -209,6 +211,7 @@ def main(argv=None):
         print_experiment_paths_table(df_path=df_path, train_data_path=train_data_path, val_data_path=val_data_path, test_data_path=test_data_path, ckpt_directory=ckpt_directory, exp_path=exp_path)
         print_training_log_table(csv_dir/"training_log.csv")
         print_metrics_table(metrics_dict, embed_shape, modality='text', mapping_path=MAPPING_PATH)
+        print_fairness_metrics_table(metrics_dict)
         
     elif args.modality == 'images':
         from trainers.vision.train import train as train_images
@@ -247,7 +250,8 @@ def main(argv=None):
             embed_size=defaults['embed_size'],
             batch_size=args.batch_size,
             freeze_backbone=FREEZE_BACKBONE,
-            args=args
+            args=args,
+            sensitive_attribute=args.sensitive_attribute,
         )
 
         exp_path,embed_shape = embed_images(
@@ -270,6 +274,7 @@ def main(argv=None):
             csv_dir = csv_dir.parent.parent
         print_experiment_paths_table(df_path=df_path, train_data_path=train_data_path, val_data_path=val_data_path, test_data_path=test_data_path, ckpt_directory=ckpt_directory, exp_path=exp_path)
         print_metrics_table(metrics_dict, embed_shape, modality='images',mapping_path=MAPPING_PATH)
+        print_fairness_metrics_table(metrics_dict)
 
     elif args.modality == 'video':
         from trainers.video.train import train as train_video
@@ -367,6 +372,7 @@ def main(argv=None):
                 model_weights=ckpt_directory,
                 model_str='GANDALF',
                 args=args,
+                sensitive_attribute=args.sensitive_attribute,
             )
 
 
@@ -384,6 +390,7 @@ def main(argv=None):
             )
             print_experiment_paths_table(df_path=df_path, train_data_path=train_data_path, val_data_path=val_data_path, test_data_path=test_data_path, ckpt_directory=ckpt_directory, exp_path=exp_path)
             print_metrics_table(metrics_dict, embed_shape, modality='tabular',mapping_path=MAPPING_PATH)
+            print_fairness_metrics_table(metrics_dict)
 
         if args.model_version == 'tabpfn':
             ### For TabPFN ###
@@ -440,7 +447,13 @@ def main(argv=None):
                 args=args,
                 finetuning_mode=FINETUNING_MODE,
                 model_str='TABPFN',
-                )
+                sensitive_attribute=args.sensitive_attribute,
+                sensitive_attribute_mapping=(
+                    json.loads((Path(test_data_path).parent / 'sensitive_attribute_mapping.json').read_text(encoding='utf-8'))
+                    if (Path(test_data_path).parent / 'sensitive_attribute_mapping.json').exists()
+                    else {}
+                ),
+            )
             
             exp_path,embed_shape = embed_tabpfn_embeddings(
                 X_train_tabpfn,
@@ -458,6 +471,7 @@ def main(argv=None):
 
             print_experiment_paths_table(df_path=df_path, train_data_path=train_data_path, val_data_path=val_data_path, test_data_path=test_data_path, ckpt_directory=ckpt_directory, exp_path=exp_path)
             print_metrics_table(metrics_dict, embed_shape, modality='tabular')
+            print_fairness_metrics_table(metrics_dict)
 
     elif args.modality == 'timeseries':
         from trainers.timeseries.train_deepar import train as train_deepar
@@ -524,4 +538,3 @@ if __name__ == "__main__":
 
 
     
-

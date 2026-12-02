@@ -53,7 +53,7 @@ def main():
 
     print(f"Dataset splits saved to:\n Train:{train_path}\n Validation: {val_path}\n Test: {test_path}")
 
-def split_dataset(train_size: float, val_size: float, test_size:float, df_path: Path, out_dir: Path, fixed_seed: bool, disable_numerical_encoding: bool, target_column:str,modality:str, disable_target_column_renaming: bool=False, grouper: str=None, mode: str='cls', time_idx_column: str=None):
+def split_dataset(train_size: float, val_size: float, test_size:float, df_path: Path, out_dir: Path, fixed_seed: bool, disable_numerical_encoding: bool, target_column:str,modality:str, disable_target_column_renaming: bool=False, grouper: str=None, mode: str='cls', time_idx_column: str=None, sensitive_attribute: str=None):
     proportions = np.asarray([train_size, val_size, test_size], dtype=float)
     if not np.isfinite(proportions).all() or (proportions <= 0).any() or not np.isclose(proportions.sum(), 1):
         raise ValueError('Train, validation, and test proportions must be positive and sum to 1.')
@@ -110,7 +110,8 @@ def split_dataset(train_size: float, val_size: float, test_size:float, df_path: 
         target_column=target_column if target_column is not None else 'labels',
         disable_numerical_encoding=disable_numerical_encoding or not classification,
         modality=modality,
-        disable_target_column_renaming=disable_target_column_renaming)
+        disable_target_column_renaming=disable_target_column_renaming,
+        sensitive_attribute=sensitive_attribute)
     if fixed_seed:
         SEED: int = 42
     else:
@@ -232,7 +233,8 @@ def enable_label_numerical_encoding(
         target_column: str,
         disable_numerical_encoding: bool,
         modality: str,
-        disable_target_column_renaming: bool):
+        disable_target_column_renaming: bool,
+        sensitive_attribute: str=None):
     
 
     if not disable_target_column_renaming:
@@ -254,6 +256,34 @@ def enable_label_numerical_encoding(
             with open(split_dir / 'label_mapping.json', 'w') as f:
 
                 json.dump(class_to_int, f, indent=4)
+
+    if sensitive_attribute is not None:
+        sensitive_column = (
+            'labels'
+            if sensitive_attribute == target_column and not disable_target_column_renaming
+            else sensitive_attribute
+        )
+        if sensitive_column not in df.columns:
+            raise ValueError(f'Sensitive attribute column {sensitive_attribute!r} was not found in the dataset.')
+        sensitive_values = df[sensitive_column]
+        if sensitive_values.isna().any():
+            raise ValueError(f'Sensitive attribute column {sensitive_attribute!r} must not contain missing values.')
+        if sensitive_values.nunique() > 2:
+            raise ValueError(
+                'DeepTune currently supports fairness detection for only binary sensitive attributes. '
+                'Consider remapping your sensitive attribute categories to exclusively two classes.'
+            )
+
+        mapping_path = split_dir / 'sensitive_attribute_mapping.json'
+        if pd.api.types.is_integer_dtype(sensitive_values.dtype):
+            mapping = {'statement': 'Labels are already binarized.'}
+        else:
+            le = LabelEncoder()
+            df[sensitive_column] = le.fit_transform(sensitive_values)
+            mapping = {str(cls): int(idx) for idx, cls in enumerate(le.classes_)}
+
+        with open(mapping_path, 'w', encoding='utf-8') as f:
+            json.dump(mapping, f, indent=4)
 
     return df
 
@@ -331,7 +361,6 @@ def make_parser() -> ArgumentParser:
         required=False,
         help="Specify the name of the column to be used as grouper for StratifiedGroupKFold splitting.",
     )
-    
 
     return parser
 

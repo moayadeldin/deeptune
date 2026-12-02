@@ -10,7 +10,10 @@ import torch
 from tqdm import tqdm
 import json
 import pandas as pd
-from sklearn.metrics import accuracy_score, mean_squared_error, mean_absolute_error
+from sklearn.metrics import (accuracy_score, mean_squared_error, mean_absolute_error,
+                             roc_auc_score)
+from fairness.metrics import (calculate_equal_opportunity_gap,
+                              calculate_group_auroc_metrics, calculate_tpr)
 
 import numpy as np
 def main():
@@ -23,8 +26,15 @@ def main():
     MODEL_WEIGHTS = args.model_weights
     MODE = args.mode
 
-    X_eval = pd.read_parquet(EVAL_PATH).drop(columns=[TARGET])
-    y_eval = pd.read_parquet(EVAL_PATH)[TARGET]
+    eval_df = pd.read_parquet(EVAL_PATH)
+    X_eval = eval_df.drop(columns=[TARGET])
+    y_eval = eval_df[TARGET]
+    mapping_path = Path(EVAL_PATH).parent / 'sensitive_attribute_mapping.json'
+    sensitive_attribute_mapping = (
+        json.loads(mapping_path.read_text(encoding='utf-8'))
+        if mapping_path.exists()
+        else {}
+    )
 
 
     if MODE == 'cls':
@@ -36,6 +46,8 @@ def main():
             mode=MODE,
             args = args,            finetuning_mode=FINETUNING_MODE,
             model_str='TABPFN',
+            sensitive_attribute=args.sensitive_attribute,
+            sensitive_attribute_mapping=sensitive_attribute_mapping,
         )
 
 
@@ -49,6 +61,8 @@ def main():
             args = args,
             finetuning_mode=FINETUNING_MODE,
             model_str='TABPFN',
+            sensitive_attribute=args.sensitive_attribute,
+            sensitive_attribute_mapping=sensitive_attribute_mapping,
         )
 
     else:
@@ -63,8 +77,13 @@ def evaluate_tabpfn(
         mode,
         finetuning_mode,
         model_str='TABPFN',
+        sensitive_attribute=None,
+        sensitive_attribute_mapping=None,
 ):
-    
+        sensitive_attribute = sensitive_attribute or getattr(args, 'sensitive_attribute', None)
+        if sensitive_attribute and mode != 'cls':
+            raise ValueError('Fairness detection is only available for classification.')
+
         if mode == 'cls':
             if finetuning_mode:
 
@@ -86,6 +105,48 @@ def evaluate_tabpfn(
                 result_dic = {
                         "accuracy": accuracy * 100,
                     }
+
+            if sensitive_attribute:
+                if sensitive_attribute not in X_eval.columns:
+                    raise ValueError(
+                        f"Sensitive attribute {sensitive_attribute!r} was not found in the evaluation dataset."
+                    )
+
+                probabilities = np.asarray(clf.predict_proba(X_eval))
+                model_classes = list(getattr(clf, 'classes_', np.unique(y_eval)))
+                ordered_classes = sorted(model_classes)
+                if probabilities.ndim != 2 or probabilities.shape[1] != len(ordered_classes):
+                    raise ValueError('TabPFN returned class probabilities with an unexpected shape.')
+                class_indices = [model_classes.index(label) for label in ordered_classes]
+                probabilities = probabilities[:, class_indices]
+
+                labels = np.asarray(y_eval)
+                predictions = np.asarray(eval_results)
+                sensitive = X_eval[sensitive_attribute].to_numpy()
+                result_dic['equal_opportunity_gap'] = calculate_equal_opportunity_gap(
+                    labels, predictions, sensitive
+                )
+                try:
+                    scores = probabilities[:, 1] if probabilities.shape[1] == 2 else probabilities
+                    result_dic['auroc'] = float(
+                        roc_auc_score(labels, scores, multi_class='ovr')
+                    )
+                except ValueError:
+                    result_dic['auroc'] = None
+                result_dic.update(
+                    calculate_group_auroc_metrics(labels, probabilities, sensitive)
+                )
+
+                group_names = {
+                    int(group_id): group_name
+                    for group_name, group_id in (sensitive_attribute_mapping or {}).items()
+                    if isinstance(group_id, int)
+                }
+                for group_id in (0, 1):
+                    group_name = group_names.get(group_id, str(group_id))
+                    result_dic[f'tpr_group_{group_name}'] = calculate_tpr(
+                        labels[sensitive == group_id], predictions[sensitive == group_id]
+                    )
 
         elif mode == 'reg':
             if finetuning_mode:

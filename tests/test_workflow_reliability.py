@@ -6,11 +6,13 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from cli import DeepTuneVisionOptions
 from desktop.config import (RunConfig, build_argv, effective_mode, load_config, loss_series,
                             metric_rows, read_run_results, resolved_config, save_config, validate_config)
 from desktop.dataset_preview import preview_dataset
 from desktop.log_stream import LineBuffer
 from handlers.split_dataset import split_dataset
+from utils import RunType
 
 
 def split(frame, tmp_path, **kwargs):
@@ -32,6 +34,48 @@ def test_split_keeps_every_row_and_stratifies(tmp_path):
     assert set(parts[0].row_id).isdisjoint(parts[2].row_id)
     again = split(frame, tmp_path)
     assert [p.row_id.tolist() for p in parts] == [p.row_id.tolist() for p in again]
+
+
+def test_sensitive_string_attribute_is_binarized_and_mapping_is_saved(tmp_path):
+    frame = pd.DataFrame({'target': ['cat', 'dog'] * 50, 'group': ['group_b', 'group_a'] * 50})
+
+    parts = split(frame, tmp_path, sensitive_attribute='group')
+
+    assert set(pd.concat(parts).group) == {0, 1}
+    mapping_path = next((tmp_path / 'out').glob('*/sensitive_attribute_mapping.json'))
+    assert json.loads(mapping_path.read_text()) == {'group_a': 0, 'group_b': 1}
+
+
+def test_sensitive_integer_attribute_is_left_unchanged(tmp_path):
+    frame = pd.DataFrame({'target': ['cat', 'dog'] * 50, 'group': [1, 0] * 50})
+
+    parts = split(frame, tmp_path, sensitive_attribute='group')
+
+    assert set(pd.concat(parts).group) == {0, 1}
+    mapping_path = next((tmp_path / 'out').glob('*/sensitive_attribute_mapping.json'))
+    assert json.loads(mapping_path.read_text()) == {'statement': 'Labels are already binarized.'}
+
+
+def test_sensitive_attribute_with_more_than_two_groups_is_rejected(tmp_path):
+    frame = pd.DataFrame({'target': ['cat', 'dog'] * 50, 'group': ['a', 'b', 'c'] * 33 + ['a']})
+    message = (
+        'DeepTune currently supports fairness detection for only binary sensitive attributes. '
+        'Consider remapping your sensitive attribute categories to exclusively two classes.'
+    )
+
+    with pytest.raises(ValueError, match=message):
+        split(frame, tmp_path, sensitive_attribute='group')
+
+
+@pytest.mark.parametrize('modality', ['text', 'tabular', 'images'])
+def test_onecall_cli_accepts_sensitive_attribute_for_supported_modalities(modality):
+    args = DeepTuneVisionOptions(
+        RunType.ONECALL,
+        args=['--modality', modality, '--df', 'data.parquet', '--out', 'out',
+              '--sensitive_attribute', 'gender'],
+    )
+
+    assert args.sensitive_attribute == 'gender'
 
 
 def test_regression_preserves_fractional_targets(tmp_path):

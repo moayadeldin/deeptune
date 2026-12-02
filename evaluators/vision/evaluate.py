@@ -9,6 +9,7 @@ from options import UNIQUE_ID, DEVICE, NUM_WORKERS, PERSIST_WORK, PIN_MEM
 from cli import DeepTuneVisionOptions
 from evaluators.vision.custom_siglip_evaluate import evaluate_siglip
 from utils import get_model_cls, RunType
+import json
 
 def main() -> None:
     args = DeepTuneVisionOptions(RunType.EVAL)
@@ -45,7 +46,7 @@ def main() -> None:
 
 
 
-def evaluate(eval_df, out, model_weights, num_classes,model_version,mode,added_layers,embed_size, batch_size, freeze_backbone, args, use_peft, model_str):
+def evaluate(eval_df, out, model_weights, num_classes,model_version,mode,added_layers,embed_size, batch_size, freeze_backbone, args, use_peft, model_str, sensitive_attribute=None):
 
     mw = Path(model_weights)
 
@@ -100,6 +101,13 @@ def evaluate(eval_df, out, model_weights, num_classes,model_version,mode,added_l
         pin_memory=PIN_MEM,
         persistent_workers=PERSIST_WORK
     )
+
+    mapping_path = Path(eval_df).parent / 'sensitive_attribute_mapping.json'
+    sensitive_attribute_mapping = (
+        json.loads(mapping_path.read_text(encoding='utf-8'))
+        if mapping_path.exists()
+        else {}
+    )
   
     test_trainer = TestTrainer(
         model=MODEL,
@@ -107,7 +115,9 @@ def evaluate(eval_df, out, model_weights, num_classes,model_version,mode,added_l
         test_loader=test_loader,
         output_dir=EVAL_OUTPUT_DIR,
         device=DEVICE,
-        mode=mode
+        mode=mode,
+        sensitive_attribute=sensitive_attribute,
+        sensitive_attribute_mapping=sensitive_attribute_mapping,
     )
     
     metrics_dict = test_trainer.test(best_model_weights_path=ckpt_path)

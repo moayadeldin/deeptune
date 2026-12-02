@@ -4,20 +4,24 @@ from datasets.text_datasets import TextDataset
 from sklearn.metrics import classification_report, roc_auc_score
 from src.nlp.multilingual_bert import CustomMultilingualBERT
 from src.nlp.multilingual_bert_peft import CustomMultilingualPeftBERT
-from helpers import load_finetunedbert_model
+from helpers import load_finetunedbert_model, print_fairness_metrics_table
 from tqdm import tqdm
 import numpy as np
 import torch.nn as nn
+
 import json
 import logging
 import time
+from pathlib import Path
 from utils import save_process_times
 from cli import DeepTuneVisionOptions
 from options import UNIQUE_ID, DEVICE
 from utils import RunType
-from datasets.text_datasets import TextDataset
+from fairness.metrics import (calculate_equal_opportunity_gap,
+                              calculate_group_auroc_metrics, calculate_tpr)
 
-def evaluate(eval_df, out, model_weights, num_classes,added_layers,embed_size, batch_size, freeze_backbone, args, use_peft, model_str):
+def evaluate(eval_df, out, model_weights, num_classes,added_layers,embed_size, batch_size,
+             freeze_backbone, args, use_peft, model_str, sensitive_attribute=None):
 
 
     if use_peft:
@@ -52,11 +56,13 @@ def evaluate(eval_df, out, model_weights, num_classes,added_layers,embed_size, b
     all_labels = []
     all_predictions = []
     all_probs = []
+    all_sensitive = []
+    sensitive_attribute = sensitive_attribute or getattr(args, 'sensitive_attribute', None)
 
     start_time = time.time()
     model.eval()
     with torch.no_grad():
-        for _, (encoding, labels, *_) in test_pbar:
+        for _, (encoding, labels, *batch_extras) in test_pbar:
             input_ids = encoding['input_ids'].to(DEVICE)
             attention_mask = encoding['attention_mask'].to(DEVICE)
             token_type_ids = encoding.get('token_type_ids', None)
@@ -84,6 +90,13 @@ def evaluate(eval_df, out, model_weights, num_classes,added_layers,embed_size, b
             all_probs.append(probs.cpu().numpy())
             all_predictions.append(predicted.cpu().numpy())
             all_labels.append(labels.cpu().numpy())
+            if sensitive_attribute:
+                extras = batch_extras[0] if batch_extras else {}
+                if sensitive_attribute not in extras:
+                    raise ValueError(
+                        f"Sensitive attribute {sensitive_attribute!r} was not found in the evaluation dataset."
+                    )
+                all_sensitive.append(extras[sensitive_attribute].cpu().numpy())
           
     # Add the accuracy and loss to the metrics dictionary  
     test_loss = test_loss / len(test_loader)
@@ -101,12 +114,30 @@ def evaluate(eval_df, out, model_weights, num_classes,added_layers,embed_size, b
     metrics_dict.update(report)
     
     try:
-        metrics_dict["auroc"] = roc_auc_score(all_labels, all_probs, multi_class="ovr")
+        scores = all_probs[:, 1] if all_probs.shape[1] == 2 else all_probs
+        metrics_dict["auroc"] = float(roc_auc_score(all_labels, scores, multi_class="ovr"))
     except ValueError:
-        metrics_dict["auroc"] = "AUROC not applicable for this setup"
+        metrics_dict["auroc"] = None
+    if sensitive_attribute:
+        sensitive = np.concatenate(all_sensitive)
+        metrics_dict['equal_opportunity_gap'] = calculate_equal_opportunity_gap(
+            all_labels, all_predictions, sensitive
+        )
+        metrics_dict.update(calculate_group_auroc_metrics(all_labels, all_probs, sensitive))
+        mapping_path = Path(eval_df).parent / 'sensitive_attribute_mapping.json'
+        mapping = json.loads(mapping_path.read_text(encoding='utf-8')) if mapping_path.exists() else {}
+        group_names = {
+            int(group_id): group_name
+            for group_name, group_id in mapping.items()
+            if isinstance(group_id, int)
+        }
+        for group_id in (0, 1):
+            group_name = group_names.get(group_id, str(group_id))
+            metrics_dict[f'tpr_group_{group_name}'] = calculate_tpr(
+                all_labels[sensitive == group_id], all_predictions[sensitive == group_id]
+            )
 
     logger.info(f"The test accuracy is: {test_accuracy:.3f}%, while the test loss is: {test_loss:.3f}")
-    # print(metrics_dict)
     args.save_args(TEST_OUTPUT_DIR)
 
     with open(TEST_OUTPUT_DIR / "full_metrics.json", 'w') as f:

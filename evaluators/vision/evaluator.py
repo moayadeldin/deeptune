@@ -10,6 +10,9 @@ import time
 
 from options import DEVICE
 
+from fairness.metrics import (calculate_equal_opportunity_gap, calculate_group_auroc_metrics,
+                              calculate_tpr)
+
 
 class TestTrainer:
     """
@@ -32,7 +35,9 @@ class TestTrainer:
         test_loader,
         mode,
         output_dir,
-        device=DEVICE
+        device=DEVICE,
+        sensitive_attribute=None,
+        sensitive_attribute_mapping=None,
     ):
         self.model = model
         self.batch_size = batch_size
@@ -42,6 +47,10 @@ class TestTrainer:
         self.output_dir = output_dir
 
         self.device = device
+        self.sensitive_attribute = sensitive_attribute
+        self.sensitive_attribute_mapping = sensitive_attribute_mapping or {}
+        if sensitive_attribute and mode != 'cls':
+            raise ValueError('The fairness bias detection is only available for classification.')
         
         # logging info
         logging.basicConfig(stream=sys.stdout, level=logging.INFO, format="%(levelname)s | %(message)s")
@@ -53,6 +62,7 @@ class TestTrainer:
             self.criterion = nn.MSELoss()
         
         
+
     def test(self, best_model_weights_path=None):
         start_time = time.time()
         if best_model_weights_path is not None:
@@ -60,9 +70,9 @@ class TestTrainer:
         self.model.to(self.device)
         self.model.eval()
         total_loss, total = 0.0, 0
-        all_labels, all_predictions, all_probs = [], [], []
+        all_labels, all_predictions, all_probs, all_sensitive = [], [], [], []
         with torch.no_grad():
-            for inputs, labels, *_ in tqdm(self.test_loader):
+            for inputs, labels, *batch_extras in tqdm(self.test_loader):
                 inputs, labels = inputs.to(self.device), labels.to(self.device)
                 if self.mode == 'reg':
                     labels = labels.view(-1, 1).float()
@@ -70,6 +80,13 @@ class TestTrainer:
                 total_loss += self.criterion(outputs, labels).item() * labels.size(0)
                 total += labels.size(0)
                 all_labels.append(labels.detach().cpu())
+                if self.sensitive_attribute:
+                    extras = batch_extras[0] if batch_extras else {}
+                    if self.sensitive_attribute not in extras:
+                        raise ValueError(
+                            f"Sensitive attribute {self.sensitive_attribute!r} was not found in the evaluation dataset."
+                        )
+                    all_sensitive.append(extras[self.sensitive_attribute].detach().cpu())
                 if self.mode == 'cls':
                     probabilities = torch.softmax(outputs, dim=1)
                     all_probs.append(probabilities.cpu())
@@ -89,6 +106,22 @@ class TestTrainer:
                 metrics['auroc'] = float(roc_auc_score(labels, scores, multi_class='ovr'))
             except ValueError:
                 metrics['auroc'] = None
+            if self.sensitive_attribute:
+                sensitive = torch.cat(all_sensitive).numpy()
+                metrics['equal_opportunity_gap'] = calculate_equal_opportunity_gap(
+                    labels, predictions, sensitive
+                )
+                metrics.update(calculate_group_auroc_metrics(labels, probabilities, sensitive))
+                group_names = {
+                    int(group_id): group_name
+                    for group_name, group_id in self.sensitive_attribute_mapping.items()
+                    if isinstance(group_id, int)
+                }
+                for group_id in (0, 1):
+                    group_name = group_names.get(group_id, str(group_id))
+                    metrics[f'tpr_group_{group_name}'] = calculate_tpr(
+                        labels[sensitive == group_id], predictions[sensitive == group_id]
+                    )
         else:
             from sklearn.metrics import mean_absolute_error, r2_score
             metrics['mae'] = float(mean_absolute_error(labels, predictions))

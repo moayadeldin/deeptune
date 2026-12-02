@@ -51,6 +51,7 @@ class DeepTuneVisionOptions:
         self.pooling: str = parsed_args.pooling
         self.mode : Optional[str] = parsed_args.mode
         self.grouper: Optional[str] = parsed_args.grouper
+        self.sensitive_attribute: Optional[str] = getattr(parsed_args, "sensitive_attribute", None)
         self.fixed_seed: bool = parsed_args.fixed_seed
 
         if run_type == RunType.TabPFNTRAIN:
@@ -240,6 +241,7 @@ class DeepTuneVisionOptions:
         p.add_argument('--eval_df', type=Path, help='Path to the evaluation dataset (parquet file).', required=True)
         p.add_argument('--model_weights', type=Path, help='Path to the model weights.', required=True)
         p.add_argument('--finetuning-mode', action='store_true', help='If set, perform fine-tuning instead of training from scratch.')
+        p.add_argument('--sensitive_attribute', type=str, help='Sensitive attribute column for binary fairness detection.')
 
     def _add_tabpfn_embed_args(self):
         p = self.parser
@@ -257,6 +259,11 @@ class DeepTuneVisionOptions:
         p.add_argument("--modality", help="Modality you work on", choices=["text", "images", "tabular", "timeseries", "video"], required=True)
         p.add_argument('--df', type=Path, required=True, help='Path to the dataframe (parquet file) to be used for training.')
         p.add_argument('--target', type=str, default='labels', help="Specify the name of your target column. Default is 'labels'.")
+        p.add_argument(
+            '--sensitive_attribute',
+            type=str,
+            help='Sensitive attribute column for binary fairness detection (text, tabular, or images).',
+        )
         p.add_argument('--raw-data', action='store_true', help='Use raw data instead of ready-to-use parquet.')
         p.add_argument('--num_epochs', type=int,default=10, help='Number of epochs. Default is 10.')
         p.add_argument('--learning_rate', type=float, default=1e-4, help='Learning rate. Default is 1e-4.')
@@ -305,6 +312,7 @@ class DeepTuneVisionOptions:
         p.add_argument('--df', type=Path, help='PARQUET file containing data.')
         p.add_argument('--use-peft', action='store_true', help='Use PEFT-adapted model.')
         p.add_argument('--eval_df', type=Path, help='PARQUET file containing testing data.')
+        p.add_argument('--sensitive_attribute', type=str, help='Sensitive attribute column for binary fairness detection.')
         p.add_argument('--num_classes', type=int,required=False, help='Number of classes in your dataset.')
         p.add_argument('--model_weights', required=False, type=Path, help='Path to model weights.')
         p.add_argument(

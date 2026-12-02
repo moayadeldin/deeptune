@@ -512,3 +512,37 @@ def print_experiment_paths_table(
             tablefmt="github"
         )
     )
+
+
+def print_fairness_metrics_table(metrics_dict):
+    """Print fairness-related evaluation metrics when fairness metrics exist."""
+    if "equal_opportunity_gap" not in metrics_dict:
+        return
+
+    def format_value(value):
+        if value is None or (
+            isinstance(value, (float, np.floating)) and math.isnan(value)
+        ):
+            return "Not available"
+        if isinstance(value, (int, float, np.number)):
+            return f"{value:.4f}"
+        return str(value)
+
+    table = [
+        ["Equal Opportunity Gap", format_value(metrics_dict["equal_opportunity_gap"])],
+        ["AUROC", format_value(metrics_dict.get("auroc"))],
+        ["Minimum Group AUROC", format_value(metrics_dict.get("min_group_auroc"))],
+        ["Maximum Group AUROC", format_value(metrics_dict.get("max_group_auroc"))],
+        ["Group AUROC Gap", format_value(metrics_dict.get("group_auroc_gap"))],
+    ]
+    table.extend(
+        [f"TPR Group {metric[len('tpr_group_'):].replace('_', ' ').title()}",
+         format_value(value)]
+        for metric, value in metrics_dict.items()
+        if metric.startswith("tpr_group_")
+    )
+
+    print("\n" + "=" * 40)
+    print("DeepTune Fairness Metrics")
+    print("=" * 40 + "\n")
+    print(tabulate(table, headers=["Metric", "Value"], tablefmt="github"))
