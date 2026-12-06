@@ -643,6 +643,12 @@ def open_video_dataset(source, transform=None, num_frames: int = 8, clip_transfo
 
 
 VAL_WORKERS_WINDOWS = 2
+# Video DataLoader workers are started with 'spawn' on every OS. Linux defaults
+# to fork(), and a child forked from a process whose PyAV/FFmpeg, OpenCV or
+# torch thread pools are running can inherit a held lock and hang for ever
+# (the CI test suite did, in test_two_workers_load_a_path_dataset). Spawn is
+# what Windows always uses, so every platform now starts workers the same way.
+VIDEO_WORKER_START_METHOD = 'spawn'
 
 
 def video_loader_kwargs(dataset, batch_size: int, shuffle: bool, num_workers='auto', role: Optional[str] = None) -> dict:
@@ -673,5 +679,8 @@ def video_loader_kwargs(dataset, batch_size: int, shuffle: bool, num_workers='au
         prepare = getattr(dataset, 'prepare_for_workers', None)
         if callable(prepare):
             prepare()
-    return dict(batch_size=batch_size, shuffle=shuffle, num_workers=workers, pin_memory=DEVICE.type == 'cuda',
-                persistent_workers=workers > 0 and role != 'once', collate_fn=collate_video_samples)
+    kwargs = dict(batch_size=batch_size, shuffle=shuffle, num_workers=workers, pin_memory=DEVICE.type == 'cuda',
+                  persistent_workers=workers > 0 and role != 'once', collate_fn=collate_video_samples)
+    if workers > 0:  # DataLoader rejects a start method without workers
+        kwargs['multiprocessing_context'] = VIDEO_WORKER_START_METHOD
+    return kwargs

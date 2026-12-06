@@ -127,9 +127,20 @@ def test_large_bytes_parquet_is_memory_mapped(clip_files, tmp_path, monkeypatch)
 def test_two_workers_load_a_path_dataset(clip_files):
     _, paths = clip_files
     dataset = VideoDataset(pd.DataFrame({'videos': [str(p) for p in paths], 'labels': [0, 1, 0, 1]}), num_frames=2)
-    loader = DataLoader(dataset, batch_size=2, num_workers=2, collate_fn=collate_video_samples)
+    dataset[0]  # decode in the parent first, as training does: a forked worker could then inherit a held lock
+    kwargs = video_loader_kwargs(dataset, 2, False, num_workers=2)
+    assert kwargs['multiprocessing_context'] == 'spawn'  # not fork, also on Linux
+    loader = DataLoader(dataset, **kwargs)
     batches = list(loader)
     assert len(batches) == 2 and batches[0][0].shape == (2, 2, 3, 32, 32)
+
+
+def test_loader_kwargs_set_no_start_method_without_workers(clip_files):
+    _, paths = clip_files
+    dataset = VideoDataset(pd.DataFrame({'videos': [str(p) for p in paths]}), num_frames=2)
+    kwargs = video_loader_kwargs(dataset, 2, False, num_workers=0)
+    assert 'multiprocessing_context' not in kwargs
+    assert len(list(DataLoader(dataset, **kwargs))) == 2  # DataLoader rejects a start method with 0 workers
 
 
 def test_multi_clip_dataset_returns_n_clips(clip_files):

@@ -10,6 +10,8 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    # The suite takes about 15 min here; fail a hang fast instead of at the 6 h default.
+    timeout-minutes: 60
 
     steps:
     - name: Checkout code
