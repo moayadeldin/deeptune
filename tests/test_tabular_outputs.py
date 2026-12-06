@@ -2,6 +2,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
+import pytest
 import torch
 from torch import nn
 
@@ -42,8 +43,8 @@ def test_gandalf_export_keeps_all_batches_and_fractional_labels(tmp_path, monkey
 
 
 def test_finetuned_tabpfn_regression_returns_a_dictionary(tmp_path, monkeypatch):
-    monkeypatch.setattr(evaluate_tabpfn, 'load', lambda _: SimpleNamespace(predict=lambda frame: np.array([1., 2., 3.])))
+    monkeypatch.setattr(evaluate_tabpfn, 'load', lambda _: SimpleNamespace(predict=lambda frame, **kwargs: np.array([1., 2., 3.])))
     result = evaluate_tabpfn.evaluate_tabpfn(pd.DataFrame({'x': [0, 1, 2]}), pd.Series([1., 2., 4.]),
                                             tmp_path, SavedArgs(), tmp_path / 'model.joblib', 'reg', True)
     assert isinstance(result, dict)
-    assert result['Mean Squared Error'] == 1 / 3
+    assert result['Mean Squared Error'] == pytest.approx(1 / 3, rel=1e-6)  # computed in float32

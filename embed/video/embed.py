@@ -1,4 +1,5 @@
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -9,10 +10,13 @@ from torch.utils.data import DataLoader
 from tqdm import tqdm
 
 from cli import DeepTuneVisionOptions
-from datasets.video_datasets import ParquetVideoDataset, native_video_transform, collate_video_samples
+from datasets.video_datasets import (VideoDataOptions, native_video_transform, open_video_dataset, video_loader_kwargs,
+                                     video_options_from_args)
 from helpers import transformations
-from options import UNIQUE_ID, DEVICE, NUM_WORKERS, PERSIST_WORK, PIN_MEM
-from utils import RunType, build_video_model, save_process_times
+from options import UNIQUE_ID, DEVICE, PIN_MEM
+from src.video.feature_backbones import SnippetBackbone
+from src.video.multi_clip import wrap_for_test_clips
+from utils import RunType, build_video_model, is_native_video_architecture, resolve_lora_rank, save_process_times
 
 
 def embed(df_path, out, model_weights, batch_size, use_case, model_version, added_layers, embed_size, num_classes, args, mode, grouper, model_str, num_frames=8, pooling="mean"):
@@ -31,25 +35,13 @@ def embed(df_path, out, model_weights, batch_size, use_case, model_version, adde
 
     EMBED_FILE = EMBED_OUTPUT / f"{model_str}_{mode}_embeddings.parquet"
 
-    use_peft = use_case == "peft"
-
-    model = build_video_model(
-        model_version=model_version,
-        num_classes=num_classes,
-        added_layers=added_layers,
-        embed_size=embed_size,
-        freeze_backbone=False,
-        mode=mode,
-        use_peft=use_peft,
-        pooling=pooling,
-    )
-
-    if use_case in ('peft', 'finetuned'):
-        mw = Path(model_weights)
-        ckpt_path = mw if mw.suffix == ".pth" else next(mw.glob("*.pth"))
-        model.load_state_dict(torch.load(ckpt_path, weights_only=True, map_location='cpu'))
+    model = load_embedding_model(model_weights, use_case, model_version, added_layers, embed_size, num_classes, args, mode, pooling)
 
     start_time = time.time()
+
+    options = video_options_from_args(args)
+    if use_case == 'pretrained':  # a bare backbone takes RGB, whatever --video_arch says
+        options = replace(options, clip_motion=None)
 
     embedding_model = VideoEmbeddingModel(
         model,
@@ -58,14 +50,17 @@ def embed(df_path, out, model_weights, batch_size, use_case, model_version, adde
         embed_size=embed_size,
         num_frames=num_frames,
         device=DEVICE,
+        options=options,
     )
 
-    df = pd.read_parquet(df_path)
+    # The dataset is opened lazily from the parquet file (paths or bytes), so
+    # the clips are not loaded into memory here.
+    combined_df = embedding_model(Path(df_path), batch_size)
 
-    combined_df = embedding_model(df, batch_size)
-
-    if grouper is not None and grouper in df.columns:
-        combined_df[grouper] = df[grouper]
+    if grouper is not None:
+        import pyarrow.parquet as pq
+        if grouper in pq.read_schema(df_path).names:
+            combined_df[grouper] = pd.read_parquet(df_path, columns=[grouper])[grouper]
 
     combined_df.to_parquet(EMBED_FILE, index=False)
 
@@ -78,6 +73,49 @@ def embed(df_path, out, model_weights, batch_size, use_case, model_version, adde
     print(f'The embeddings file is saved in {EMBED_OUTPUT}')
 
     return EMBED_OUTPUT, combined_df.shape
+
+
+def load_embedding_model(model_weights, use_case, model_version, added_layers, embed_size, num_classes, args, mode, pooling="mean"):
+    """The model embeddings come from.
+
+    'finetuned' and 'peft' rebuild the trained model and load its weights. 'pretrained' has no trained head, so a head
+    would give the output of random layers: it returns the bare pretrained backbone instead, whose features have the
+    backbone's own width and ignore added_layers and embed_size. Time and space are averaged whatever --pooling says,
+    since an attention layer would be untrained too. `args.embedding_source` records which it was."""
+    if use_case == 'pretrained':
+        if pooling != 'mean':
+            print(f'--pooling {pooling} does not apply to pretrained embeddings: bare backbone features are averaged over time and space.')
+        backbone = SnippetBackbone(model_version, pretrained=True)
+        args.embedding_source = f'bare backbone {model_version}, weights {backbone.weights_name}, averaged over time and space'
+        args.weights_licence = backbone.weights_licence  # some DEFAULT weights are non-commercial, e.g. vit_h_14's
+        args.weights_revision = getattr(backbone, 'weights_revision', None)
+        return backbone
+
+    use_peft = use_case == "peft"
+    mw = Path(model_weights)
+    ckpt_path = mw if mw.suffix == ".pth" else next(mw.glob("*.pth"))
+    lora_rank = None
+    if use_peft and is_native_video_architecture(model_version):
+        lora_rank = resolve_lora_rank(args, ckpt_path)
+        if lora_rank is not None:
+            args.lora_rank = lora_rank
+
+    model = build_video_model(
+        model_version=model_version,
+        num_classes=num_classes,
+        added_layers=added_layers,
+        embed_size=embed_size,
+        freeze_backbone=False,
+        mode=mode,
+        use_peft=use_peft,
+        pooling=pooling,
+        lora_rank=lora_rank,
+    )
+    model.load_state_dict(torch.load(ckpt_path, weights_only=True, map_location='cpu'))
+    args.embedding_source = f'{use_case} weights from {ckpt_path}'
+    from src.video.feature_backbones import record_weights
+    record_weights(args, model_version)
+    return model
 
 
 def main():
@@ -100,6 +138,9 @@ def main():
     NUM_FRAMES = args.num_frames
     POOLING = args.pooling
 
+    if args.export_dfanalyze and args.dfanalyze_dims is not None and args.dfanalyze_train_df is None:
+        args.parser.error('--dfanalyze_dims fits PCA on the training rows: give them with --dfanalyze_train_df.')
+
     embed(
         df_path=DF_PATH,
         num_classes=NUM_CLASSES,
@@ -118,6 +159,13 @@ def main():
         pooling=POOLING,
     )
 
+    if args.export_dfanalyze:
+        from embed.video.dfanalyze import export_from_args
+        splits = {name: path for name, path in (('train', args.dfanalyze_train_df), ('val', args.dfanalyze_val_df)) if path is not None}
+        splits['embed'] = DF_PATH
+        export_from_args(args, splits, MODEL_WEIGHTS, USE_CASE, MODEL_VERSION, ADDED_LAYERS, EMBED_SIZE, NUM_CLASSES, MODE, OUT, MODEL_STR,
+                         BATCH_SIZE, NUM_FRAMES, POOLING, GROUPER, main_split='embed')
+
 
 class VideoEmbeddingModel:
     """
@@ -127,28 +175,25 @@ class VideoEmbeddingModel:
     existing 2D vision backbones.
     """
 
-    def __init__(self, model, model_version, added_layers=2, embed_size=1000, num_frames=8, device=DEVICE):
-        self.model = model
+    def __init__(self, model, model_version, added_layers=2, embed_size=1000, num_frames=8, device=DEVICE,
+                 options: VideoDataOptions | None = None):
+        self.options = options or VideoDataOptions()
+        # --test_clips N: embeddings are averaged over N clips per video.
+        self.model = wrap_for_test_clips(model, self.options.test_clips, 'cls', test_crops=self.options.test_crops)
         self.model_version = model_version
         self.added_layers = added_layers
         self.embed_size = embed_size
         self.num_frames = num_frames
         self.device = device
 
-    def __call__(self, df: DataFrame, batch_size: int = 2) -> DataFrame:
-        if df.empty:
+    def __call__(self, df, batch_size: int = 2) -> DataFrame:
+        """`df`: a DataFrame or a parquet/CSV/XLSX path, either storage format."""
+        dataset = open_video_dataset(df, transform=transformations, num_frames=self.num_frames,
+                                     clip_transform=native_video_transform(self.model_version),
+                                     options=self.options, num_clips=self.options.test_clips)
+        if len(dataset) == 0:
             raise ValueError('The embedding dataset is empty.')
-        dataset = ParquetVideoDataset(df, transform=transformations, num_frames=self.num_frames,
-                                       clip_transform=native_video_transform(self.model_version))
-        data_loader = DataLoader(
-            dataset,
-            batch_size=batch_size,
-            shuffle=False,
-            num_workers=NUM_WORKERS,
-            pin_memory=PIN_MEM,
-            persistent_workers=PERSIST_WORK,
-            collate_fn=collate_video_samples,
-        )
+        data_loader = DataLoader(dataset, **video_loader_kwargs(dataset, batch_size, False, self.options.num_workers))
         return self._extract_embeddings(data_loader)
 
     def _extract_embeddings(self, data_loader: DataLoader) -> DataFrame:
@@ -188,7 +233,7 @@ class VideoEmbeddingModel:
         with torch.no_grad():
             for batch in tqdm(data_loader):
                 data, labels, *extras = batch
-                data = data.to(self.device)
+                data = data.to(self.device, non_blocking=PIN_MEM)
 
                 embeddings = self.model(data, extract_embed=True)
 

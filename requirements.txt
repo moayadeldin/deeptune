@@ -152,3 +152,6 @@ Werkzeug==3.1.3
 wheel==0.47.0
 widgetsnbextension==4.0.14
 yarl==1.22.0
+# video analysis (PyAV: exact-frame decoding, codec motion vectors; openpyxl: Excel label sheets)
+av==19.0.2
+openpyxl==3.1.5

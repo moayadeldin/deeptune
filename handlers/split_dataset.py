@@ -1,3 +1,5 @@
+import os
+
 import numpy as np
 import pandas as pd
 from argparse import ArgumentParser, RawTextHelpFormatter
@@ -53,6 +55,55 @@ def main():
 
     print(f"Dataset splits saved to:\n Train:{train_path}\n Validation: {val_path}\n Test: {test_path}")
 
+VIDEO_GROUP_COLUMN = 'group'
+
+
+def resolve_grouper(columns, grouper, modality: str):
+    """Video datasets with a 'group' column are split by group unless a grouper was given."""
+    if grouper:
+        return grouper
+    if modality == 'video' and VIDEO_GROUP_COLUMN in list(columns):
+        print(f"Found a '{VIDEO_GROUP_COLUMN}' column: clips of one group stay in the same split.")
+        return VIDEO_GROUP_COLUMN
+    return grouper
+
+
+def check_group_split(parts: dict, grouper: str, label_column: str = None, classification: bool = False) -> dict:
+    """Raise if a split is empty or a group appears in two splits; warn about
+    classes a split lacks. Returns a summary for split_summary.json."""
+    empty = [name for name, part in parts.items() if len(part) == 0]
+    if empty:
+        counts = ', '.join(f'{name}={len(part)}' for name, part in parts.items())
+        raise ValueError(f'The group split left the {" and ".join(empty)} split empty ({counts} clips). '
+                         f'Add more distinct {grouper!r} groups or change the split proportions.')
+    seen = {}
+    for name, part in parts.items():
+        for group in pd.unique(part[grouper]):
+            if group in seen and seen[group] != name:
+                raise AssertionError(f'Group {group!r} appears in both {seen[group]} and {name}.')
+            seen[group] = name
+    seen = {}
+    for name, part in parts.items():  # clips cut from one video file: never in two splits, whatever the grouper
+        if not _holds_video_paths(part):
+            continue
+        for video in pd.unique(part['videos'].map(lambda value: os.path.normcase(str(value)))):
+            if video in seen and seen[video] != name:
+                raise AssertionError(f'Video {video!r} appears in both {seen[video]} and {name}.')
+            seen[video] = name
+    summary = {'strategy': 'group', 'grouper': grouper,
+               'sample_counts': {name: int(len(part)) for name, part in parts.items()},
+               'group_counts': {name: int(part[grouper].nunique()) for name, part in parts.items()}}
+    if classification and label_column:
+        every = set().union(*(set(part[label_column]) for part in parts.values()))
+        missing = {name: sorted(map(str, every - set(part[label_column]))) for name, part in parts.items()}
+        missing = {name: classes for name, classes in missing.items() if classes}
+        if missing:
+            warnings.warn(f'Group split could not place every class in every split: {missing}. '
+                          'Add more groups per class for a fully stratified split.', UserWarning)
+        summary['classes_missing'] = missing
+    return summary
+
+
 def split_dataset(train_size: float, val_size: float, test_size:float, df_path: Path, out_dir: Path, fixed_seed: bool, disable_numerical_encoding: bool, target_column:str,modality:str, disable_target_column_renaming: bool=False, grouper: str=None, mode: str='cls', time_idx_column: str=None):
     proportions = np.asarray([train_size, val_size, test_size], dtype=float)
     if not np.isfinite(proportions).all() or (proportions <= 0).any() or not np.isclose(proportions.sum(), 1):
@@ -66,6 +117,7 @@ def split_dataset(train_size: float, val_size: float, test_size:float, df_path: 
     test_dataset_path = split_dir / f"test_split.parquet"
     
     df = pd.read_parquet(df_path)
+    grouper = resolve_grouper(df.columns, grouper, modality)
     target_column = target_column or 'labels'
     if target_column not in df.columns:
         raise ValueError(f'Target column {target_column!r} was not found in the dataset.')
@@ -77,6 +129,7 @@ def split_dataset(train_size: float, val_size: float, test_size:float, df_path: 
         raise ValueError(f'Grouper column {grouper!r} must exist and contain no missing values.')
     if grouper == target_column:
         raise ValueError('The grouper must be different from the target column.')
+    check_repeated_videos(df, grouper, '--df')
     classification = mode == 'cls' and modality != 'timeseries'
     if classification:
         issues = classification_split_issues(df[target_column].value_counts().to_dict(),
@@ -176,6 +229,11 @@ def split_dataset(train_size: float, val_size: float, test_size:float, df_path: 
         train_data = X_train.reset_index(drop=True)
         val_data = X_val.reset_index(drop=True)
         test_data = X_test.reset_index(drop=True)
+        summary = check_group_split({'train': train_data, 'validation': val_data, 'test': test_data}, grouper,
+                                    label_column, classification)
+        (split_dir / 'split_summary.json').write_text(json.dumps(summary, indent=2), encoding='utf-8')
+        print('Group split: ' + ', '.join(f'{name}={count} clips/{summary["group_counts"][name]} groups'
+                                          for name, count in summary['sample_counts'].items()) + '.')
 
         df_test_indices = pd.DataFrame({'Test Set Indices in the Original Dataframe': X_test.index})
     
@@ -224,6 +282,148 @@ def split_dataset(train_size: float, val_size: float, test_size:float, df_path: 
     test_data.to_parquet(test_dataset_path, index=False)
 
     return train_dataset_path, val_dataset_path, test_dataset_path
+
+
+def _checked_target(frame: DataFrame, name: str, target_column: str, grouper: str, classification: bool) -> DataFrame:
+    """The checks split_dataset makes on one file, for the two entry points below that take whole files."""
+    if target_column not in frame.columns:
+        raise ValueError(f'Target column {target_column!r} was not found in {name}.')
+    if target_column != 'labels' and 'labels' in frame.columns:
+        raise ValueError(f'{name} already contains labels; choose labels as the target or rename that column.')
+    if frame[target_column].isna().any():
+        raise ValueError(f'{name} has missing target values.')
+    if grouper and (grouper not in frame.columns or frame[grouper].isna().any()):
+        raise ValueError(f'Grouper column {grouper!r} must exist in {name} and contain no missing values.')
+    if grouper == target_column:
+        raise ValueError('The grouper must be different from the target column.')
+    check_repeated_videos(frame, grouper, name)
+    if not classification:
+        values = pd.to_numeric(frame[target_column], errors='coerce')
+        if not np.isfinite(values.to_numpy(dtype=float)).all():
+            raise ValueError(f'Regression targets in {name} must be finite numeric values.')
+        frame = frame.assign(**{target_column: values})
+    return frame
+
+
+def check_repeated_videos(frame: DataFrame, grouper: str, name: str) -> None:
+    """With a grouper, every clip cut from one video file (start_sec/end_sec ranges) must share one grouper value;
+    otherwise a split by that grouper puts one video in training and test while the group check passes.
+
+    Without a grouper nothing is refused here: the run warns about test videos shared with training (stdout and the
+    evaluation report), and k-fold groups repeated sources by their video, as before."""
+    if not grouper or not _holds_video_paths(frame):
+        return
+    keys = frame['videos'].map(lambda value: os.path.normcase(str(value)))
+    repeated = keys.duplicated(keep=False)
+    if not repeated.any():
+        return
+    per_video = pd.DataFrame({'video': keys, 'group': frame[grouper].astype(str)})[repeated].groupby('video')['group'].nunique()
+    split = per_video[per_video > 1]
+    if len(split):
+        raise ValueError(f'{name}: clips cut from one video have different {grouper!r} values (e.g. {list(split.index[:2])}), '
+                         f'so a split by {grouper!r} could put one video in two splits. Give every clip of a video the same '
+                         f'{grouper!r} value.')
+
+
+def _holds_video_paths(frame: DataFrame) -> bool:
+    return 'videos' in frame.columns and len(frame) > 0 and isinstance(frame['videos'].iloc[0], str)
+
+
+def _video_paths(frame: DataFrame, parquet_path: Path) -> set:
+    """Absolute paths of the clips. A relative path is relative to its Parquet file's folder, as the k-fold code reads it
+    (evaluators/video/run_validation.py), not to the current folder."""
+    if not _holds_video_paths(frame):
+        return set()  # clip bytes carry no path
+    root = Path(parquet_path).resolve().parent
+    return {str(path.resolve() if path.is_absolute() else (root / path).resolve()) for path in map(Path, frame['videos'])}
+
+
+def prepare_whole_dataset(df_path: Path, out_dir: Path, disable_numerical_encoding: bool, target_column: str, modality: str,
+                          grouper: str = None, mode: str = 'cls') -> Path:
+    """--cv_only: every row of `df_path` goes to cross-validation, so nothing is split off here. The file gets the same
+    label encoding and checks as split_dataset and is written as data_splits_*/cv_pool.parquet. No test file exists."""
+    split_dir = Path(out_dir) / f"data_splits_{UNIQUE_ID}"
+    df = pd.read_parquet(df_path)
+    grouper = resolve_grouper(df.columns, grouper, modality)
+    target_column = target_column or 'labels'
+    classification = mode == 'cls'
+    df = _checked_target(df, '--df', target_column, grouper, classification)
+    if classification and df[target_column].nunique() < 2:
+        raise ValueError(f'Classification needs at least 2 classes; found {df[target_column].nunique()}.')
+    split_dir.mkdir(parents=True, exist_ok=True)
+    df = enable_label_numerical_encoding(df, split_dir, target_column, disable_numerical_encoding or not classification, modality, False)
+    path = split_dir / 'cv_pool.parquet'
+    df.reset_index(drop=True).to_parquet(path, index=False)
+    summary = {'strategy': 'cv_only', 'note': 'every row is cross-validated; no test split was carved', 'sample_counts': {'cv_pool': int(len(df))}}
+    if grouper:
+        summary.update(grouper=grouper, group_counts={'cv_pool': int(df[grouper].nunique())})
+    (split_dir / 'split_summary.json').write_text(json.dumps(summary, indent=2), encoding='utf-8')
+    print(f'--cv_only: all {len(df)} clips of --df are cross-validated; no test split.')
+    return path
+
+
+def split_with_test_file(df_path: Path, test_df_path: Path, out_dir: Path, fixed_seed: bool, disable_numerical_encoding: bool,
+                         target_column: str, modality: str, grouper: str = None, mode: str = 'cls', seed: int = None):
+    """--test_df: the test split is the given file, and `df_path` is split into training and validation only.
+
+    Validation takes INNER_VALIDATION_FRACTION of the rows, whole groups and stratified, exactly as inside each k-fold
+    model (evaluators/video/validation.py), so a refit on these rows is trained the way its cross-validation folds were.
+    Labels are encoded on both files together; the test file may not hold a class that `df_path` lacks, nor share a
+    group or a video path with it. Returns (train, validation, test) paths like split_dataset."""
+    from evaluators.video.validation import INNER_VALIDATION_FRACTION, inner_validation_split
+    split_dir = Path(out_dir) / f"data_splits_{UNIQUE_ID}"
+    dev, test = pd.read_parquet(df_path), pd.read_parquet(test_df_path)
+    grouper = resolve_grouper(dev.columns, grouper, modality)
+    target_column = target_column or 'labels'
+    classification = mode == 'cls'
+    dev = _checked_target(dev, '--df', target_column, grouper, classification)
+    test = _checked_target(test, '--test_df', target_column, grouper, classification)
+    if not len(test):
+        raise ValueError('--test_df has no rows.')
+    if list(dev.columns) != list(test.columns):
+        raise ValueError(f'--df and --test_df must have the same columns; found {list(dev.columns)} and {list(test.columns)}.')
+    if grouper:
+        shared = sorted(set(dev[grouper].astype(str)) & set(test[grouper].astype(str)))  # 3 and '3' name one group
+        if shared:
+            raise ValueError(f'--df and --test_df share {len(shared)} {grouper!r} groups (e.g. {shared[:3]}): clips of one group '
+                             'would be both trained on and tested.')
+    shared_paths = _video_paths(dev, df_path) & _video_paths(test, test_df_path)
+    if shared_paths:
+        raise ValueError(f'--df and --test_df share {len(shared_paths)} video files (e.g. {sorted(shared_paths)[:2]}).')
+    overlap_check = f'by {grouper!r} groups and video paths' if grouper else 'by video paths only (no group column)'
+    if not grouper and not (_holds_video_paths(dev) and _holds_video_paths(test)):
+        overlap_check = ('cannot be checked: the clips are stored as bytes and there is no group column, so a clip or source in both '
+                         'files would go unnoticed')
+        warnings.warn(f'--test_df: overlap between --df and --test_df {overlap_check}. Add a group column.', UserWarning)
+    if classification:
+        unknown = sorted(set(test[target_column].astype(str)) - set(dev[target_column].astype(str)))
+        if unknown:
+            raise ValueError(f'--test_df has classes that --df lacks: {unknown[:10]}. The model could never predict them.')
+        counts = dev[target_column].value_counts()
+        if len(counts) < 2:
+            raise ValueError(f'Classification needs at least 2 classes; found {len(counts)}.')
+    split_dir.mkdir(parents=True, exist_ok=True)
+    both = enable_label_numerical_encoding(pd.concat([dev, test], ignore_index=True), split_dir, target_column,
+                                           disable_numerical_encoding or not classification, modality, False)
+    dev, test = both.iloc[:len(dev)].reset_index(drop=True), both.iloc[len(dev):].reset_index(drop=True)
+    if seed is None:
+        seed = 42 if fixed_seed else int(np.random.randint(low=0, high=1_000))
+    groups = dev[grouper].tolist() if grouper else None
+    train_rows, val_rows = inner_validation_split(dev['labels'].to_numpy(), np.arange(len(dev)), groups, mode, seed, INNER_VALIDATION_FRACTION)
+    parts = {'train': dev.iloc[np.sort(train_rows)].reset_index(drop=True), 'validation': dev.iloc[np.sort(val_rows)].reset_index(drop=True),
+             'test': test}
+    if grouper:
+        summary = check_group_split(parts, grouper, 'labels', classification)
+    else:
+        summary = {'strategy': 'per_class' if classification else 'random', 'sample_counts': {k: int(len(v)) for k, v in parts.items()}}
+    summary.update(test_source='--test_df', test_file=str(Path(test_df_path).resolve()), validation_fraction_of_df=INNER_VALIDATION_FRACTION,
+                   validation_seed=int(seed), overlap_check=overlap_check)
+    (split_dir / 'split_summary.json').write_text(json.dumps(summary, indent=2), encoding='utf-8')
+    print('Split with --test_df: ' + ', '.join(f'{name}={len(part)}' for name, part in parts.items()) + ' clips.')
+    paths = tuple(split_dir / f'{name}_split.parquet' for name in ('train', 'val', 'test'))
+    for part, path in zip(parts.values(), paths):
+        part.to_parquet(path, index=False)
+    return paths
 
 
 def enable_label_numerical_encoding(
