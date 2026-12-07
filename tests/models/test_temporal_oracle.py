@@ -32,7 +32,9 @@ CHANCE_MAX = 0.62  # 0.5 + 3.4 standard errors
 REVERSED_MAX = 0.25  # the true label flips under reversal, so a motion model should now be wrong
 FRAMES = 8
 # Epochs and learning rate per model family. Training accuracy is not used anywhere below.
-BUDGET = {'early_fusion': (15, 2e-3), 'tsm': (10, 2e-3), 'cnn_rnn': (10, 2e-3), 'two_stream': (15, 2e-3),
+# early_fusion: 15 epochs passed on 3 of 5 model seeds (lowest held-out 0.745) and seed 0 scored 0.835 on Linux CI;
+# 30 epochs pass on all five (lowest 0.945, reversed <= 0.065, shuffled mean <= 0.41).
+BUDGET = {'early_fusion': (30, 2e-3), 'tsm': (10, 2e-3), 'cnn_rnn': (10, 2e-3), 'two_stream': (15, 2e-3),
           'single_frame': (15, 2e-3), 'mean': (10, 2e-3), 'attention': (10, 2e-3), 'late_fusion': (25, 2e-3)}
 TT_POOLING = 'temporal_transformer:num_frames=8,tt_dim=64,tt_heads=4,tt_layers=2'
 TT_BUDGET = (15, 3e-4)
