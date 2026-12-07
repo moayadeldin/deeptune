@@ -78,7 +78,7 @@ METADATA_PACKAGES = [
     "regex", "requests", "packaging", "filelock", "numpy", "PyYAML",
     "tensorboard", "tensorboard-data-server", "scikit-learn", "scipy",
     "pandas", "pyarrow", "joblib", "omegaconf", "hyperopt", "einops",
-    "opencv-python", "pillow", "dearpygui", "Markdown", "protobuf", "grpcio",
+    "opencv-python", "av", "pillow", "dearpygui", "Markdown", "protobuf", "grpcio",
     "Werkzeug",
 ]
 
@@ -91,6 +91,15 @@ hiddenimports = [
     # else in this codebase.
     "src.nlp.multilingual_bert",
     "src.nlp.multilingual_bert_peft",
+    # desktop/app.py's --tool-worker (G1) imports these entry points by name.
+    "select_model", "ensemble", "extract_features", "train_feature_head", "analyse_embeddings",
+    # ... and G2's evaluators (by module name; the scripts/ benchmarks are not packaged)
+    "evaluators.video.localization_report", "evaluators.video.report", "evaluators.video.abstention_fit",
+    "analysis.unsupervised", "analysis.timeline",
+    # F1: the Search Videos page (search_videos imports the SigLIP embedder lazily)
+    "search_videos", "analysis.video_search", "analysis.siglip_embedder",
+    # F4 / F2: event export and label projects
+    "export_events", "analysis.event_export", "analysis.labelling",
 ]
 
 for _pkg in COLLECT_ALL_PACKAGES:

@@ -24,7 +24,22 @@ defaults={
     'group_ids': None
 }
 
-def main(argv=None):
+def training_log_dir(ckpt_directory) -> Path:
+    """Folder holding training_log.csv: the trainers write it next to the
+    checkpoint (trainval_output_*/), so for a weights file that is its parent."""
+    path = Path(ckpt_directory)
+    return path.parent if path.is_file() else path
+
+
+def build_parser():
+    """deeptune.py's argument parser, built without parsing anything (the desktop GUI coverage test reads it)."""
+    return DeepTuneVisionOptions.build_parser(RunType.ONECALL)
+
+
+def parse_args(argv=None):
+    """Parse and check a deeptune.py command line without running it. Every refusal ends in the parser's error (exit
+    code 2) with its reason, so select_model.py checks each candidate with this function and the rules live in one place.
+    Returns (args, cfg, training_options)."""
     args = DeepTuneVisionOptions(RunType.ONECALL, args=argv)
     from desktop.config import RunConfig, validate_config, effective_mode
     values = {key: getattr(args, key) for key in RunConfig.__dataclass_fields__ if hasattr(args, key)}
@@ -35,15 +50,91 @@ def main(argv=None):
     values["added_layers"] = args.added_layers or 2
     values["embed_size"] = args.embed_size if args.embed_size is not None else 1000
     values["num_classes"] = args.num_classes if args.num_classes is not None else 2
+    values["trainable_params"] = "" if args.trainable_params is None else str(args.trainable_params)
+    values["options"] = {"task": args.task}  # C2: a localisation run's --df is a manifest or annotation folder
     cfg = RunConfig(**values)
     issues = validate_config(cfg)
+    # --- action localisation (C2, CtxPL) ---
+    import sys
+    from localization.config import localization_issues
+    given = {token.split('=', 1)[0][2:].replace('-', '_') for token in (sys.argv[1:] if argv is None else argv)
+             if token.startswith('--')}
+    issues.extend(localization_issues(args, given))
+    if args.task == 'localization':
+        args.localization_given = sorted(given)
+    # --- end C2 ---
+    if args.trainable_params is not None and args.modality not in ('images', 'video'):
+        issues.append('--trainable_params is only supported for the images and video modalities.')
+    if args.modality == 'video' and getattr(args, 'video_flip', False):
+        # A mirror swaps "moves left"/"moves right": refuse it on datasets that
+        # declare direction-dependent labels (Phase 2 benchmarks' dataset.json).
+        from benchmarks.guards import UnsafeAugmentationError, check_flip_augmentation
+        try:
+            check_flip_augmentation(args.df, hflip=True)
+        except UnsafeAugmentationError as exc:
+            issues.append(str(exc))
+    # --- training basics (T1) ---
+    from handlers.training_args import TrainingOptions
+    training_options = TrainingOptions.from_args(args)
+    issues.extend(training_options.issues(effective_mode(cfg)))
+    if training_options.non_default() and args.modality not in ('images', 'video'):
+        issues.append('These flags are only supported for the images and video modalities: '
+                      + ', '.join('--' + name for name in training_options.non_default()))
+    # --- end training basics ---
+    # --- evaluation suite (B3) ---
+    if args.modality != 'video':
+        if args.validation != 'holdout':
+            issues.append('--validation kfold and bootstrap632 are only supported for the video modality.')
+        if args.export_dfanalyze:
+            issues.append('--export_dfanalyze is only supported for the video modality.')
+    elif args.validation != 'holdout' and training_options.resume is not None:
+        issues.append('--resume cannot be combined with --validation: every fold must train a fresh model.')
+    # --- end B3 ---
+    # --- abstention (R2) ---
+    if args.target_error is not None:
+        if args.modality != 'video':
+            issues.append('--target_error is only supported for the video modality.')
+        elif effective_mode(cfg) != 'cls':
+            issues.append('--target_error needs classification: a regression model has no error rate to bound.')
+        elif args.calib_fraction >= globals()['defaults']['train_size']:
+            issues.append(f"--calib_fraction must be below the training share, {globals()['defaults']['train_size']}.")
+        if args.abstain_score == 'expected_error' and args.no_error_model:
+            issues.append('--abstain_score expected_error needs the error model, so it cannot be combined with --no_error_model.')
+    # --- end R2 ---
+    # --- model selection support (R3a): CV on every row, or a test split given as a file ---
+    if args.cv_only or args.test_df is not None:
+        if args.modality != 'video':
+            issues.append('--cv_only and --test_df are only supported for the video modality.')
+        if args.cv_only and args.validation == 'holdout':
+            issues.append('--cv_only needs --validation kfold or bootstrap632: without a test split, holdout scores nothing.')
+        if args.cv_only and args.test_df is not None:
+            issues.append('--cv_only carves no test split, so it cannot take --test_df.')
+        if args.cv_only and (args.target_error is not None or args.export_dfanalyze):
+            issues.append('--cv_only trains no final model, so --target_error and --export_dfanalyze do not apply.')
+        if args.test_df is not None and (Path(args.test_df).suffix.lower() != '.parquet' or not Path(args.test_df).is_file()):
+            issues.append(f'--test_df must be an existing .parquet file: {args.test_df}')
+    # --- end R3a ---
     if issues:
         args.parser.error("\n".join(issues))
+    return args, cfg, training_options
+
+
+def main(argv=None):
+    args, cfg, training_options = parse_args(argv)
+    from desktop.config import effective_mode
     args.mode = effective_mode(cfg)
     args.type = cfg.gandalf_type
     defaults = dict(globals()["defaults"], mode=args.mode, fixed_seed=args.fixed_seed, disable_numerical_encoding=args.mode == "reg")
+    # --- training basics (T1): --seed varies training, not the test set; the split stays the fixed one ---
+    if training_options.seed is not None:
+        defaults['fixed_seed'] = True
+    # --- end training basics ---
 
     parent_dir = date_id(root_dir=args.out)
+
+    if args.task == 'localization':  # C2: CtxPL on cached snippet features; nothing below applies
+        from localization.run import train_from_args
+        return train_from_args(args, Path(args.out) / parent_dir, training_options, args.localization_given)
 
     TARGET = args.target
     RAW_DATA = args.raw_data
@@ -68,24 +159,55 @@ def main(argv=None):
         dataset_dir=args.df,
         out=Path(args.out)/parent_dir,
         modality=args.modality,
+        video_storage=args.video_storage,
     )
+    if args.modality == 'video':
+        # A 'group' column (e.g. one source video per group) keeps related clips
+        # in one split; recorded in args so embeddings carry the column too.
+        from handlers.split_dataset import resolve_grouper
+        import pyarrow.parquet as pq
+        GROUPER = args.grouper = resolve_grouper(pq.read_schema(df_path).names, GROUPER, args.modality)
 
-    train_data_path, val_data_path, test_data_path = split_dataset(
-        train_size=defaults['train_size'],
-        val_size=defaults['val_size'],
-        test_size=defaults['test_size'],
-        df_path=df_path,
-        out_dir=Path(args.out)/parent_dir,
-        fixed_seed=defaults['fixed_seed'],
-        disable_numerical_encoding=defaults['disable_numerical_encoding'],
-        target_column=TARGET,
-        modality=args.modality,
-        grouper=GROUPER,
-        mode=args.mode,
-        time_idx_column=args.time_idx_column,
-    )
+    if args.modality == 'video' and args.cv_only:  # R3a: every row is cross-validated, so no split is carved
+        from handlers.split_dataset import prepare_whole_dataset
+        train_data_path = prepare_whole_dataset(df_path, Path(args.out)/parent_dir, defaults['disable_numerical_encoding'], TARGET,
+                                                args.modality, GROUPER, args.mode)
+        val_data_path = test_data_path = None
+    elif args.modality == 'video' and args.test_df is not None:  # R3a: the caller's own test file; --df gives train + validation
+        from handlers.split_dataset import split_with_test_file
+        train_data_path, val_data_path, test_data_path = split_with_test_file(
+            df_path, args.test_df, Path(args.out)/parent_dir, defaults['fixed_seed'], defaults['disable_numerical_encoding'], TARGET,
+            args.modality, GROUPER, args.mode, seed=training_options.seed)  # --seed picks the validation groups too, as in each fold
+    else:
+        train_data_path, val_data_path, test_data_path = split_dataset(
+            train_size=defaults['train_size'],
+            val_size=defaults['val_size'],
+            test_size=defaults['test_size'],
+            df_path=df_path,
+            out_dir=Path(args.out)/parent_dir,
+            fixed_seed=defaults['fixed_seed'],
+            disable_numerical_encoding=defaults['disable_numerical_encoding'],
+            target_column=TARGET,
+            modality=args.modality,
+            grouper=GROUPER,
+            mode=args.mode,
+            time_idx_column=args.time_idx_column,
+        )
+
+    # --- abstention (R2): whole groups move from training to a separate calibration split; validation and test do not change ---
+    calibration_data_path = None
+    if args.target_error is not None:
+        from evaluators.video.abstention_fit import carve_calibration_split
+        calibration_seed = 42 if defaults['fixed_seed'] else None  # like the split: --seed varies training, not which groups calibrate
+        calibration_data_path = carve_calibration_split(train_data_path, args.calib_fraction, defaults['train_size'], GROUPER, calibration_seed,
+                                                        args.target_error, args.abstain_delta, args.abstain_guarantee)
+    # --- end R2 ---
 
     df = pd.read_parquet(train_data_path, columns=['labels'])
+
+    if args.modality == 'video':  # lets an ensemble verify what each class index means (inference/ensemble.py); the R2 carve above leaves the mapping as it was
+        from inference.common import label_mapping_record
+        args.label_mapping_path, args.label_mapping_sha256 = label_mapping_record(Path(train_data_path).parent / 'label_mapping.json')
 
     USE_CASE = 'peft' if args.use_peft else 'finetuned'
 
@@ -93,17 +215,6 @@ def main(argv=None):
                      for p in Path(Path(args.out)/parent_dir).glob("data_splits*") 
                      if (p / "label_mapping.json").exists()), None)
     
-    ### For TabPFN ###
-    train_df = pd.read_parquet(train_data_path)
-    X_train_tabpfn = train_df.drop(columns=['labels'])
-    y_train_tabpfn = train_df['labels']
-    val_df = pd.read_parquet(val_data_path)
-    X_val_tabpfn = val_df.drop(columns=['labels'])
-    y_val_tabpfn = val_df['labels']
-    eval_df = pd.read_parquet(test_data_path)
-    X_eval_tabpfn = eval_df.drop(columns=['labels'])
-    y_eval_tabpfn = eval_df['labels']
-
     if args.modality in ('images', 'video', 'text') and args.mode == 'cls':
         mapping = json.loads(MAPPING_PATH.read_text(encoding='utf-8')) if MAPPING_PATH else {}
         classes = len(mapping) or int(df['labels'].nunique())
@@ -203,9 +314,7 @@ def main(argv=None):
                 batch_size = args.batch_size,
                 use_case="finetuned")
             
-        csv_dir = Path(ckpt_directory)
-        if csv_dir.is_file():
-            csv_dir = csv_dir.parent
+        csv_dir = training_log_dir(ckpt_directory)
         print_experiment_paths_table(df_path=df_path, train_data_path=train_data_path, val_data_path=val_data_path, test_data_path=test_data_path, ckpt_directory=ckpt_directory, exp_path=exp_path)
         print_training_log_table(csv_dir/"training_log.csv")
         print_metrics_table(metrics_dict, embed_shape, modality='text', mapping_path=MAPPING_PATH)
@@ -231,8 +340,12 @@ def main(argv=None):
             args=args,
             mode=defaults['mode'],
             model_str=args.model_version,
-            model_version=args.model_version
+            model_version=args.model_version,
+            trainable_params=args.trainable_params,
         )
+        if args.trainable_params is not None and args.embed_size is not None:
+            # A PEFT budget picks the LoRA rank (= embed_size); eval/embed must rebuild that shape.
+            defaults['embed_size'] = args.embed_size
 
         metrics_dict = evaluate_images(
             eval_df=test_data_path,
@@ -265,9 +378,7 @@ def main(argv=None):
             mode=defaults['mode'],
             grouper=GROUPER,
         )
-        csv_dir = Path(ckpt_directory)
-        if csv_dir.is_file():
-            csv_dir = csv_dir.parent.parent
+        csv_dir = training_log_dir(ckpt_directory)
         print_experiment_paths_table(df_path=df_path, train_data_path=train_data_path, val_data_path=val_data_path, test_data_path=test_data_path, ckpt_directory=ckpt_directory, exp_path=exp_path)
         print_metrics_table(metrics_dict, embed_shape, modality='images',mapping_path=MAPPING_PATH)
 
@@ -275,6 +386,29 @@ def main(argv=None):
         from trainers.video.train import train as train_video
         from evaluators.video.evaluate import evaluate as evaluate_video
         from embed.video.embed import embed as embed_video
+
+        # --- evaluation suite (B3) ---
+        from evaluators.video.report import shared_source_warning
+        video_split_warning = None if args.cv_only else shared_source_warning(test_data_path, train_data_path, val_data_path)
+        if video_split_warning:
+            print(f'Warning: {video_split_warning}')
+        # The folds run before the final model, and on train + validation rows only.
+        video_eval_config = dict(mode=defaults['mode'], num_classes=args.num_classes, model_version=args.model_version, model_str=args.model_version,
+                                 use_peft=args.use_peft, added_layers=defaults['added_layers'], embed_size=defaults['embed_size'],
+                                 batch_size=args.batch_size, freeze_backbone=FREEZE_BACKBONE, num_frames=args.num_frames, pooling=args.pooling)
+        if args.validation != 'holdout':
+            from evaluators.video.run_validation import run_video_validation
+            video_train_config = dict(batch_size=args.batch_size, num_epochs=defaults['num_epochs'], learning_rate=defaults['learning_rate'],
+                                      added_layers=defaults['added_layers'], embed_size=defaults['embed_size'], freeze_backbone=FREEZE_BACKBONE,
+                                      use_peft=args.use_peft, num_classes=args.num_classes, fixed_seed=defaults['fixed_seed'], mode=defaults['mode'],
+                                      model_str=args.model_version, model_version=args.model_version, num_frames=args.num_frames,
+                                      pooling=args.pooling, trainable_params=args.trainable_params)
+            run_video_validation(args, train_data_path, val_data_path, Path(args.out)/parent_dir, train_video, evaluate_video,
+                                 video_train_config, video_eval_config, GROUPER)
+        # --- end B3 ---
+        if args.cv_only:  # R3a: the cross-validation is the whole run
+            print(" ✅ Cross-validation is complete (--cv_only: no final model and no test score). The results are in validation_*/.")
+            return
 
         ckpt_directory = train_video(
             train_df=train_data_path,
@@ -295,7 +429,12 @@ def main(argv=None):
             model_version=args.model_version,
             num_frames=args.num_frames,
             pooling=args.pooling,
+            trainable_params=args.trainable_params,
         )
+        if args.trainable_params is not None and args.embed_size is not None:
+            # A PEFT budget on a 2D backbone picks the LoRA rank (= embed_size); eval/embed must rebuild
+            # that shape. Native models keep embed_size, and eval/embed read args.lora_rank.
+            defaults['embed_size'] = args.embed_size
 
         metrics_dict = evaluate_video(
             eval_df=test_data_path,
@@ -332,12 +471,38 @@ def main(argv=None):
             num_frames=args.num_frames,
             pooling=args.pooling,
         )
-        csv_dir = Path(ckpt_directory)
-        if csv_dir.is_file():
-            csv_dir = csv_dir.parent.parent
+        csv_dir = training_log_dir(ckpt_directory)
         print_experiment_paths_table(df_path=df_path, train_data_path=train_data_path, val_data_path=val_data_path, test_data_path=test_data_path, ckpt_directory=ckpt_directory, exp_path=exp_path)
-        # print_training_log_table(csv_dir/"training_log.csv")
+        print_training_log_table(csv_dir/"training_log.csv")
         print_metrics_table(metrics_dict, embed_shape, modality='video',mapping_path=MAPPING_PATH)
+        # --- evaluation suite (B3): last, so that a problem here cannot cost the results above ---
+        if args.export_dfanalyze:
+            from embed.video.dfanalyze import export_from_args
+            export_from_args(args, {'train': train_data_path, 'val': val_data_path, 'test': test_data_path}, ckpt_directory, USE_CASE,
+                             args.model_version, defaults['added_layers'], defaults['embed_size'], args.num_classes, defaults['mode'],
+                             Path(args.out)/parent_dir, args.model_version, args.batch_size, args.num_frames, args.pooling, GROUPER)
+        if args.report_boot > 0:
+            from evaluators.video.run_validation import write_final_report
+            write_final_report(args, Path(args.out)/parent_dir, ckpt_directory, test_data_path, val_data_path, train_data_path, MAPPING_PATH,
+                               evaluate_video, dict(video_eval_config, embed_size=defaults['embed_size']), GROUPER,
+                               extra_warnings=[video_split_warning] if video_split_warning else [])
+        # --- end B3 ---
+        # --- abstention (R2): after the test scores, which it does not see; the report then checks the fitted rule on them ---
+        if args.target_error is not None:
+            from datasets.video_datasets import video_options_from_args
+            from evaluators.video.abstention_fit import fit_on_calibration_split, report_on_eval_dir
+            from utils import is_native_video_architecture, resolve_lora_rank
+            abstention_rule = fit_on_calibration_split(
+                calibration_data_path, ckpt_directory, target_error=args.target_error, delta=args.abstain_delta, guarantee=args.abstain_guarantee,
+                score_name=args.abstain_score, model_version=args.model_version, num_classes=args.num_classes, added_layers=defaults['added_layers'],
+                embed_size=defaults['embed_size'], freeze_backbone=FREEZE_BACKBONE, use_peft=args.use_peft, batch_size=args.batch_size, num_frames=args.num_frames,
+                pooling=args.pooling, video_options=video_options_from_args(args), grouper=GROUPER, other_splits=(train_data_path, val_data_path, test_data_path),
+                lora_rank=resolve_lora_rank(args, ckpt_directory) if args.use_peft and is_native_video_architecture(args.model_version) else None,
+                disjoint_by_construction=True,  # this run drew the calibration rows from training before it trained
+                void_reasons=['--resume_allow_data_change was set, so the weights may have trained on these calibration rows.'] if training_options.resume_allow_data_change else [])
+            report_on_eval_dir(abstention_rule, next(path for path in sorted((Path(args.out)/parent_dir).glob('eval_output_*')) if path.is_dir()), test_data_path, GROUPER,
+                               n_boot=args.report_boot, calib_df=calibration_data_path)
+        # --- end R2 ---
 
     elif args.modality == 'tabular':
 
@@ -515,7 +680,26 @@ def main(argv=None):
 
     
 
+def ensure_utf8_stdio():
+    """Make stdout/stderr UTF-8 so the emoji status lines can't crash a finished run.
+
+    On Windows, output redirected to a file defaults to cp1252, and the report
+    titles (e.g. print_training_log_table) raised UnicodeEncodeError after the
+    test results and embeddings were already saved. The desktop worker does the
+    same in desktop/app.py.
+    """
+    import sys
+
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (ValueError, OSError):
+                pass
+
+
 if __name__ == "__main__":
+    ensure_utf8_stdio()
     main()
 
 

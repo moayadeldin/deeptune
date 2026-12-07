@@ -27,6 +27,10 @@ from src.vision.convnext_peft import adjustedPeftConvNext
 from src.video.video3d import adjustedVideo3D, VIDEO3D_ARCHITECTURES
 from src.video.video3d_peft import adjustedPeftVideo3D
 from src.video.frame_pool import VideoFramePoolClassifier
+from src.video.single_frame import VideoSingleFrameClassifier
+from src.video.temporal import build_temporal_model
+from handlers.video_arch import PROBE_ARCHITECTURES, TEMPORAL_ARCHITECTURES, parse_pooling_spec
+from handlers.video_backbones import is_hub_frame_backbone, is_hub_video_backbone
 
 from helpers import fixed_seed
 
@@ -39,6 +43,7 @@ MODEL_CLS_MAP: dict[str, Type[nn.Module]] = {
     "vgg": adjustedVGGNet,
     "vit": adjustedViT,
     "convnext": adjustedConvNext,
+    "dummy": adjustedResNet,  # untrained resnet18, for tests and smoke runs
 }
 
 PEFT_MODEL_CLS_MAP: dict[str, Type[nn.Module]] = {
@@ -49,6 +54,7 @@ PEFT_MODEL_CLS_MAP: dict[str, Type[nn.Module]] = {
     "vgg": adjustedPeftVGGNet,
     "vit": adjustedViTPeft,
     "convnext": adjustedPeftConvNext,
+    "dummy": adjustedPeftResNet,  # untrained resnet18, for tests and smoke runs
 }
 
 # Native spatio-temporal video architectures (3D-CNNs and video transformers).
@@ -61,6 +67,11 @@ VIDEO3D_MODEL_CLS_MAP: dict[str, Type[nn.Module]] = {
 VIDEO3D_PEFT_MODEL_CLS_MAP: dict[str, Type[nn.Module]] = {
     version: adjustedPeftVideo3D for version in VIDEO3D_ARCHITECTURES
 }
+
+# Temporal strategies for 2D-backbone video models (--pooling). "single_frame"
+# is the Karpathy single-frame baseline: the backbone sees only the middle
+# frame (src/video/single_frame.py).
+VIDEO_POOLING_CHOICES: tuple[str, ...] = ("mean", "attention", "single_frame")
 
 
 class UseCase(Enum):
@@ -127,8 +138,10 @@ def get_model_architecture(model_version: str):
     # follow the "<family><depth>" naming convention (e.g. "resnet50") the
     # regex below expects, so they're matched directly against the known set
     # rather than falling through to it.
-    if model_version in VIDEO3D_ARCHITECTURES or model_version == "dummy_video3d":
+    if is_native_video_architecture(model_version):
         return model_version
+    if is_hub_frame_backbone(model_version):  # siglip2_b16, dinov3_vitb16: the same frame-backbone class
+        return "siglip"
     match = re.match(r"^[a-zA-Z]+", model_version)
     if match:
         return match.group()
@@ -142,7 +155,7 @@ def is_native_video_architecture(model_version: str) -> bool:
     model built on one of the 2D image backbones under src/vision/ (e.g.
     "resnet50").
     """
-    return model_version in VIDEO3D_ARCHITECTURES or model_version == "dummy_video3d"
+    return model_version in VIDEO3D_ARCHITECTURES or model_version == "dummy_video3d" or is_hub_video_backbone(model_version)
 
 
 def get_video_model_cls(model_version: str, use_peft: bool = False) -> Type[nn.Module]:
@@ -157,6 +170,11 @@ def get_video_model_cls(model_version: str, use_peft: bool = False) -> Type[nn.M
         video_map = VIDEO3D_PEFT_MODEL_CLS_MAP if use_peft else VIDEO3D_MODEL_CLS_MAP
         return video_map.get(model_version, adjustedPeftVideo3D if use_peft else adjustedVideo3D)
 
+    if get_model_architecture(model_version) == "siglip":
+        # Video only: the images modality keeps its own SigLIP pipeline (src/vision/siglip.py).
+        from src.video.siglip_backbone import adjustedPeftSiglip, adjustedSiglip
+        return adjustedPeftSiglip if use_peft else adjustedSiglip
+
     return get_model_cls(get_model_architecture(model_version), use_peft=use_peft)
 
 
@@ -169,6 +187,7 @@ def build_video_model(
     mode: str,
     use_peft: bool = False,
     pooling: str = "mean",
+    lora_rank: int | None = None,
 ) -> nn.Module:
     """
     Builds DeepTune's video classifier for `model_version` - either a native
@@ -178,11 +197,57 @@ def build_video_model(
     [B, T, C, H, W] and share the same forward(x, extract_embed=False) API, so
     the rest of DeepTune's Trainer/TestTrainer/embedding pipeline treats them
     identically regardless of which family was chosen.
+
+    `pooling` is a frame pooling or a temporal architecture's spec, e.g.
+    "tsm:tsm_fold_div=8" (handlers/video_arch.py, src/video/temporal.py).
+
+    `lora_rank` applies to native PEFT models only, where None means the rank
+    equals embed_size, as in runs recorded before --lora_rank existed. The other
+    PEFT models tie the rank to embed_size and ignore it.
     """
+    if is_hub_video_backbone(model_version):  # V-JEPA 2, VideoMAE: a transformers encoder and a probe
+        from src.video.hub_backbones import build_hub_video_model
+        return build_hub_video_model(model_version, num_classes, freeze_backbone, mode, use_peft, pooling, embed_size, lora_rank,
+                                     added_layers=added_layers)
+    if parse_pooling_spec(pooling)[0] in PROBE_ARCHITECTURES:
+        raise ValueError(f"{pooling} applies to clip models with their own tokens (V-JEPA 2, VideoMAE). For {model_version}, "
+                         "train a probe on cached features: extract_features.py, then train_feature_head.py.")
+
     model_cls = get_video_model_cls(model_version, use_peft=use_peft)
 
+    if lora_rank is not None and not (use_peft and is_native_video_architecture(model_version)):
+        print(f'--lora_rank {lora_rank} is ignored: {lora_rank_ignored_reason(model_version, use_peft)}')
+
+    # --- temporal architectures (Phase 3) ---
+    arch, arch_options = parse_pooling_spec(pooling)
+    if arch in TEMPORAL_ARCHITECTURES:
+        if is_native_video_architecture(model_version):
+            raise ValueError(f"{arch} needs a 2D image backbone (e.g. resnet18); {model_version} is a native video architecture.")
+        return build_temporal_model(arch, arch_options, model_cls, model_version, num_classes, added_layers, embed_size,
+                                    freeze_backbone, mode)
+    # --- end temporal architectures ---
+
     if is_native_video_architecture(model_version):
+        if pooling == "single_frame":
+            raise ValueError(
+                f"pooling='single_frame' needs a 2D image backbone (e.g. resnet18); "
+                f"{model_version} is a native video architecture."
+            )
+        if use_peft:
+            return model_cls(num_classes, model_version, added_layers, embed_size, freeze_backbone, task_type=mode,
+                             lora_rank=lora_rank)
         return model_cls(num_classes, model_version, added_layers, embed_size, freeze_backbone, task_type=mode)
+
+    if pooling == "single_frame":
+        return VideoSingleFrameClassifier(
+            frame_model_cls=model_cls,
+            frame_model_version=model_version,
+            num_classes=num_classes,
+            added_layers=added_layers,
+            embedding_layer_size=embed_size,
+            freeze_backbone=freeze_backbone,
+            task_type=mode,
+        )
 
     return VideoFramePoolClassifier(
         frame_model_cls=model_cls,
@@ -194,6 +259,31 @@ def build_video_model(
         task_type=mode,
         pooling=pooling,
     )
+
+
+def lora_rank_ignored_reason(model_version: str, use_peft: bool) -> str:
+    """Why --lora_rank has no effect on this model; only native PEFT models read it."""
+    if not use_peft:
+        return 'this run does not use --use-peft.'
+    return f'it only applies to native video models, and {model_version} uses --embed_size as its LoRA rank.'
+
+
+def resolve_lora_rank(args, checkpoint=None) -> int | None:
+    """The LoRA rank to rebuild a native PEFT model with: args.lora_rank when it
+    is set, else the value recorded in cli_arguments.json next to `checkpoint`,
+    else None, which means the rank equals embed_size (old runs)."""
+    rank = getattr(args, 'lora_rank', None)
+    if isinstance(rank, int) and not isinstance(rank, bool):
+        return rank
+    if checkpoint is None:
+        return None
+    try:
+        recorded = json.loads((Path(checkpoint).parent / 'cli_arguments.json').read_text(encoding='utf-8-sig'))
+    except (OSError, ValueError):
+        return None
+    rank = recorded.get('lora_rank') if isinstance(recorded, dict) else None
+    return rank if isinstance(rank, int) and not isinstance(rank, bool) else None
+
 
 ### DEPRECATED ###
 # def save_cli_args(args: Namespace, outdir: Path) -> None:
@@ -218,7 +308,7 @@ def build_video_model(
 #         json.dump(cli_dict, f, indent=4)
 
 
-def set_seed(use_fixed_seed: bool) -> None:
+def set_seed(use_fixed_seed: bool) -> int:
     if use_fixed_seed:
         SEED = 42
         fixed_seed(SEED)
@@ -227,6 +317,7 @@ def set_seed(use_fixed_seed: bool) -> None:
         fixed_seed(SEED)
         warnings.warn('This will set a random seed for different initialization affecting Deeptune, inclduing weights and datasets splits. You are safe to neglect this warning if you are using Deeptune for purposes other than training or generating data splits', category=UserWarning)
         warnings.warn("This is liable to increase variability across consecutive runs of DeepTune.", category=UserWarning)
+    return SEED
         
 def save_process_times(epoch_times, total_duration, outdir,process):
     """

@@ -8,27 +8,33 @@ version = "2.0.0"
 description = "Multimodal deep learning training, evaluation, and embeddings with a desktop interface"
 authors = [{name = "Moayadeldin Hussain", email = "moayadeldin@gmail.com"}]
 readme = "README.md"
-requires-python = "==3.10.*"
+requires-python = ">=3.12"
 dynamic = ["dependencies"]
 
 [project.optional-dependencies]
 test = ["pytest>=7.4,<10"]
+# select_model.py --search bayes (Optuna's TPE sampler). Optional: nothing else imports it.
+search = ["optuna>=4,<6"]
 
 [project.scripts]
 deeptune = "deeptune:main"
 deeptune-desktop = "desktop.app:main"
 
 [tool.setuptools]
-py-modules = ["deeptune", "infer", "cli", "helpers", "utils", "options"]
+py-modules = ["deeptune", "infer", "cli", "helpers", "utils", "options", "select_model", "analyse_embeddings", "ask", "chapters",
+              "ensemble", "export_events", "extract_features", "search_videos", "segment", "track", "train_feature_head"]
 
 [tool.setuptools.dynamic]
 dependencies = {file = ["requirements.txt"]}
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["desktop*", "datasets*", "handlers*", "src*", "trainers*", "evaluators*", "embed*", "autoencoders*", "inference*"]
+include = ["desktop*", "datasets*", "handlers*", "src*", "trainers*", "evaluators*", "embed*", "autoencoders*", "inference*", "benchmarks*", "analysis*",
+           "explain*", "localization*", "spatial*", "coordinate_regressors*"]
 namespaces = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["ui: requires a graphics-capable desktop"]
+# A test still running after 15 min dumps every thread's stack, so a hang names itself.
+faulthandler_timeout = 900
+markers = ["ui: requires a graphics-capable desktop", "slow: takes a minute or more on CPU; still part of the full suite", "seed_study: repeats an oracle over several model seeds, minutes each; the check scripts deselect it"]
