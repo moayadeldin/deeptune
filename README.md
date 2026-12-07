@@ -20,7 +20,7 @@
 
 ## How to Install?
 
-Given that your device is running on Python 3.10:
+Given that your device is running on Python 3.12 or newer (the pinned dependencies need it):
 
 ```bash
     $ python -m venv deeptune

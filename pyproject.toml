@@ -8,7 +8,7 @@ version = "2.0.0"
 description = "Multimodal deep learning training, evaluation, and embeddings with a desktop interface"
 authors = [{name = "Moayadeldin Hussain", email = "moayadeldin@gmail.com"}]
 readme = "README.md"
-requires-python = "==3.10.*"
+requires-python = ">=3.12"
 dynamic = ["dependencies"]
 
 [project.optional-dependencies]
