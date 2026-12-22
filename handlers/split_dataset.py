@@ -66,6 +66,40 @@ def split_dataset(train_size: float, val_size: float, test_size:float, df_path: 
     test_dataset_path = split_dir / f"test_split.parquet"
     
     df = pd.read_parquet(df_path)
+    # A prepared image dataset carries explicit roles and already encoded labels.
+    # Keep the regular split path unchanged for every unmarked dataset.
+    if '__deeptune_split__' in df.columns:
+        if modality != 'images' or mode != 'cls' or grouper or target_column not in (None, 'labels'):
+            raise ValueError('Prepared splits require image classification, target labels and no grouper.')
+        if '__deeptune_labels__' not in df or 'labels' in df:
+            raise ValueError('Expected exactly one prepared target column.')
+        roles = df.pop('__deeptune_split__')
+        df = df.rename(columns={'__deeptune_labels__': 'labels'})
+        if roles.isna().any() or set(roles) != {'train', 'val', 'test'}:
+            raise ValueError('Prepared splits must contain exactly train, val and test roles.')
+        if 'image_name' in df and (df.image_name.isna().any() or df.image_name.duplicated().any()):
+            raise ValueError('Missing or repeated image_name in prepared splits.')
+        train_labels = set(df.loc[roles == 'train', 'labels'])
+        if (not pd.api.types.is_integer_dtype(df.labels) or df.labels.isna().any()
+                or len(train_labels) < 2 or train_labels != set(range(len(train_labels)))
+                or not df.labels.isin(train_labels).all()):
+            raise ValueError('Expected consecutive integer labels from zero, all present in training.')
+        split_dir.mkdir(parents=True, exist_ok=True)
+        paths = train_dataset_path, val_dataset_path, test_dataset_path
+        counts = {}
+        for role, dest in zip(('train', 'val', 'test'), paths):
+            part = df.loc[roles == role]
+            counts['validation' if role == 'val' else role] = len(part)
+            part.reset_index(drop=True).to_parquet(dest, index=False)
+        pd.DataFrame({'Test Set Indices in the Original Dataframe': df.index[roles == 'test']}).to_csv(
+            split_dir / 'test_indices.csv', index=False)
+        (split_dir / 'label_mapping.json').write_text(
+            json.dumps({str(k): k for k in range(len(train_labels))}), encoding='utf-8')
+        (split_dir / 'split_summary.json').write_text(
+            json.dumps({'strategy': 'provided', 'sample_counts': counts}, indent=2), encoding='utf-8')
+        print('Using provided splits:', counts)
+        return paths
+
     target_column = target_column or 'labels'
     if target_column not in df.columns:
         raise ValueError(f'Target column {target_column!r} was not found in the dataset.')

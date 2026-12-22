@@ -41,7 +41,8 @@ def main() -> None:
         embed_size=EMBED_SIZE,
         batch_size=BATCH_SIZE,
         freeze_backbone=FREEZE_BACKBONE,
-        args=args
+        args=args,
+        sensitive_attribute=args.sensitive_attribute,
     )
 
 
